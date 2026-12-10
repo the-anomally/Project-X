@@ -36,10 +36,14 @@ with tab_overview:
     dashboard_df = conn.query("SELECT * FROM project_dashboard ORDER BY due_date ASC;", ttl=0)
     finance_df = conn.query("SELECT * FROM project_financials ORDER BY id ASC;", ttl=0)
 
-    total_budget = float(finance_df["budget"].sum())
-    total_spent = float(finance_df["total_spent"].sum())
-    total_remaining = float(finance_df["remaining_budget"].sum())
-    total_hours = float(finance_df["total_hours"].sum())
+    # Convert PostgreSQL NUMERIC (Decimal) columns to float for metrics and charts
+    for col in ["budget", "total_hours", "labor_cost", "direct_expenses", "total_spent", "remaining_budget"]:
+        finance_df[col] = finance_df[col].astype(float)
+
+    total_budget = finance_df["budget"].sum()
+    total_spent = finance_df["total_spent"].sum()
+    total_remaining = finance_df["remaining_budget"].sum()
+    total_hours = finance_df["total_hours"].sum()
 
     c1, c2, c3, c4 = st.columns(4)
     c1.metric("Total Budget", f"${total_budget:,.2f}")
@@ -47,10 +51,49 @@ with tab_overview:
     c3.metric("Remaining Budget", f"${total_remaining:,.2f}")
     c4.metric("Hours Logged", f"{total_hours:.1f} hrs")
 
+    st.divider()
+
+    # Financial Charts
+    chart_left, chart_right = st.columns(2)
+
+    with chart_left:
+        st.subheader("Budget vs. Actual Spend")
+        budget_chart_df = finance_df[["title", "budget", "total_spent"]].rename(
+            columns={
+                "title": "Project",
+                "budget": "Budget ($)",
+                "total_spent": "Actual Spend ($)",
+            }
+        )
+        st.bar_chart(
+            budget_chart_df,
+            x="Project",
+            y=["Budget ($)", "Actual Spend ($)"],
+            stack=False,
+        )
+
+    with chart_right:
+        st.subheader("Spend Breakdown: Labor vs. Expenses")
+        breakdown_chart_df = finance_df[["title", "labor_cost", "direct_expenses"]].rename(
+            columns={
+                "title": "Project",
+                "labor_cost": "Labor Cost ($)",
+                "direct_expenses": "Direct Expenses ($)",
+            }
+        )
+        st.bar_chart(
+            breakdown_chart_df,
+            x="Project",
+            y=["Labor Cost ($)", "Direct Expenses ($)"],
+            stack=True,
+        )
+
+    st.divider()
+
     st.subheader("Project Progress & Tasks")
     st.dataframe(dashboard_df, use_container_width=True, hide_index=True)
 
-    st.subheader("Budget vs. Actual Spend")
+    st.subheader("Budget vs. Actual Spend (Details)")
     st.dataframe(finance_df, use_container_width=True, hide_index=True)
 
 # ---------------------------------------------------------
