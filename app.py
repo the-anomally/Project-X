@@ -9,7 +9,7 @@ conn = st.connection("postgresql", type="sql")
 
 
 def run_write(query_sql: str, params: dict):
-    """Execute an INSERT or UPDATE safely and clear cached reads."""
+    """Execute a single INSERT or UPDATE safely and clear cached reads."""
     with conn.session as session:
         session.execute(text(query_sql), params)
         session.commit()
@@ -18,7 +18,10 @@ def run_write(query_sql: str, params: dict):
 
 # Load core lookup data
 users_df = conn.query("SELECT id, full_name, role, hourly_rate FROM users ORDER BY id;", ttl=60)
-projects_df = conn.query("SELECT id, title, status, priority, progress, budget FROM projects ORDER BY id;", ttl=0)
+projects_df = conn.query(
+    "SELECT id, title, status, priority, progress, budget, due_date FROM projects ORDER BY id;",
+    ttl=0,
+)
 
 user_map = dict(zip(users_df["full_name"], users_df["id"]))
 project_map = dict(zip(projects_df["title"], projects_df["id"]))
@@ -53,7 +56,6 @@ with tab_overview:
 
     st.divider()
 
-    # Financial Charts
     chart_left, chart_right = st.columns(2)
 
     with chart_left:
@@ -97,9 +99,142 @@ with tab_overview:
     st.dataframe(finance_df, use_container_width=True, hide_index=True)
 
 # ---------------------------------------------------------
-# TAB 2: ADD PROJECTS & MANAGE TASKS
+# TAB 2: INLINE EDITING + ADD PROJECTS & TASKS
 # ---------------------------------------------------------
 with tab_tasks:
+    # --- Inline Project Status & Progress Editor ---
+    st.subheader("Edit Project Status & Progress")
+    st.caption("Double-click a Status or Progress cell to update it, then click Save Project Changes.")
+
+    projects_edit_df = projects_df[["id", "title", "priority", "status", "progress", "due_date"]].copy()
+    edited_projects_df = st.data_editor(
+        projects_edit_df,
+        key="projects_editor",
+        use_container_width=True,
+        hide_index=True,
+        disabled=["id", "title", "priority", "due_date"],
+        column_config={
+            "id": st.column_config.NumberColumn("ID", width="small"),
+            "title": st.column_config.TextColumn("Project"),
+            "priority": st.column_config.TextColumn("Priority"),
+            "status": st.column_config.SelectboxColumn(
+                "Status",
+                options=["backlog", "in_progress", "review", "completed", "on_hold"],
+                required=True,
+            ),
+            "progress": st.column_config.NumberColumn(
+                "Progress (%)",
+                min_value=0,
+                max_value=100,
+                step=5,
+                format="%d%%",
+                required=True,
+            ),
+            "due_date": st.column_config.DateColumn("Due Date"),
+        },
+    )
+
+    if st.button("Save Project Changes", type="primary"):
+        project_changes = 0
+        with conn.session as session:
+            for idx, row in edited_projects_df.iterrows():
+                orig = projects_edit_df.loc[idx]
+                new_progress = 0 if row["progress"] != row["progress"] else int(row["progress"])
+                if row["status"] != orig["status"] or new_progress != int(orig["progress"]):
+                    session.execute(
+                        text(
+                            """
+                            UPDATE projects
+                            SET status = CAST(:status AS project_status),
+                                progress = :progress
+                            WHERE id = :id
+                            """
+                        ),
+                        {
+                            "status": row["status"],
+                            "progress": new_progress,
+                            "id": int(row["id"]),
+                        },
+                    )
+                    project_changes += 1
+            session.commit()
+
+        if project_changes > 0:
+            st.cache_data.clear()
+            st.success(f"Saved updates to {project_changes} project(s)!")
+            st.rerun()
+        else:
+            st.info("No project changes to save.")
+
+    st.divider()
+
+    # --- Inline Task Status Editor ---
+    st.subheader("Edit Task Statuses")
+    st.caption("Double-click any task's Status cell to change it, then click Save Task Changes.")
+
+    tasks_df = conn.query(
+        """
+        SELECT t.id, p.title AS project, t.title AS task, u.full_name AS assignee, t.status, t.due_date
+        FROM tasks t
+        JOIN projects p ON t.project_id = p.id
+        LEFT JOIN users u ON t.assignee_id = u.id
+        ORDER BY t.due_date ASC NULLS LAST, t.id ASC;
+        """,
+        ttl=0,
+    )
+
+    edited_tasks_df = st.data_editor(
+        tasks_df,
+        key="tasks_editor",
+        use_container_width=True,
+        hide_index=True,
+        disabled=["id", "project", "task", "assignee", "due_date"],
+        column_config={
+            "id": st.column_config.NumberColumn("ID", width="small"),
+            "project": st.column_config.TextColumn("Project"),
+            "task": st.column_config.TextColumn("Task"),
+            "assignee": st.column_config.TextColumn("Assignee"),
+            "status": st.column_config.SelectboxColumn(
+                "Status",
+                options=["todo", "in_progress", "done"],
+                required=True,
+            ),
+            "due_date": st.column_config.DateColumn("Due Date"),
+        },
+    )
+
+    if st.button("Save Task Changes", type="primary"):
+        task_changes = 0
+        with conn.session as session:
+            for idx, row in edited_tasks_df.iterrows():
+                orig = tasks_df.loc[idx]
+                if row["status"] != orig["status"]:
+                    session.execute(
+                        text(
+                            """
+                            UPDATE tasks
+                            SET status = CAST(:status AS task_status)
+                            WHERE id = :id
+                            """
+                        ),
+                        {
+                            "status": row["status"],
+                            "id": int(row["id"]),
+                        },
+                    )
+                    task_changes += 1
+            session.commit()
+
+        if task_changes > 0:
+            st.cache_data.clear()
+            st.success(f"Saved updates to {task_changes} task(s)!")
+            st.rerun()
+        else:
+            st.info("No task changes to save.")
+
+    st.divider()
+
+    # --- Forms to Add New Projects & Tasks ---
     col_left, col_right = st.columns(2)
 
     with col_left:
@@ -168,20 +303,6 @@ with tab_tasks:
                     )
                     st.success("Task added!")
                     st.rerun()
-
-    st.divider()
-    st.subheader("All Tasks")
-    tasks_df = conn.query(
-        """
-        SELECT t.id, p.title AS project, t.title AS task, u.full_name AS assignee, t.status, t.due_date
-        FROM tasks t
-        JOIN projects p ON t.project_id = p.id
-        LEFT JOIN users u ON t.assignee_id = u.id
-        ORDER BY t.due_date ASC NULLS LAST;
-        """,
-        ttl=0,
-    )
-    st.dataframe(tasks_df, use_container_width=True, hide_index=True)
 
 # ---------------------------------------------------------
 # TAB 3: LOG TIME & EXPENSES
