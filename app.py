@@ -1,3 +1,4 @@
+import pandas as pd
 import streamlit as st
 from sqlalchemy import text
 
@@ -16,8 +17,31 @@ def run_write(query_sql: str, params: dict):
     st.cache_data.clear()
 
 
+# Detect whether the users table includes an email column
+user_cols_df = conn.query(
+    """
+    SELECT column_name, is_nullable
+    FROM information_schema.columns
+    WHERE table_schema = 'public' AND table_name = 'users';
+    """,
+    ttl=300,
+)
+user_col_info = dict(zip(user_cols_df["column_name"], user_cols_df["is_nullable"]))
+has_email_col = "email" in user_col_info
+email_required = user_col_info.get("email") == "NO"
+
 # Load core lookup data
-users_df = conn.query("SELECT id, full_name, role, hourly_rate FROM users ORDER BY id;", ttl=60)
+if has_email_col:
+    users_df = conn.query(
+        "SELECT id, full_name, email, role, hourly_rate FROM users ORDER BY id;",
+        ttl=0,
+    )
+else:
+    users_df = conn.query(
+        "SELECT id, full_name, role, hourly_rate FROM users ORDER BY id;",
+        ttl=0,
+    )
+
 projects_df = conn.query(
     "SELECT id, title, status, priority, progress, budget, due_date FROM projects ORDER BY id;",
     ttl=0,
@@ -26,18 +50,31 @@ projects_df = conn.query(
 user_map = dict(zip(users_df["full_name"], users_df["id"]))
 project_map = dict(zip(projects_df["title"], projects_df["id"]))
 
-tab_overview, tab_tasks, tab_finance = st.tabs([
+tab_overview, tab_tasks, tab_finance, tab_team = st.tabs([
     "📋 Dashboard & Financials",
     "✅ Projects & Tasks",
     "⏱️ Log Time & Expenses",
+    "👥 Team & Rates",
 ])
 
 # ---------------------------------------------------------
-# TAB 1: LIVE DASHBOARD & FINANCIALS
+# TAB 1: LIVE DASHBOARD, CHARTS & CSV EXPORTS
 # ---------------------------------------------------------
 with tab_overview:
     dashboard_df = conn.query("SELECT * FROM project_dashboard ORDER BY due_date ASC;", ttl=0)
     finance_df = conn.query("SELECT * FROM project_financials ORDER BY id ASC;", ttl=0)
+    time_export_df = conn.query(
+        """
+        SELECT te.id, p.title AS project, u.full_name AS team_member, te.hours,
+               u.hourly_rate, (te.hours * u.hourly_rate) AS labor_cost,
+               te.billable, te.work_date, te.notes
+        FROM time_entries te
+        JOIN projects p ON te.project_id = p.id
+        LEFT JOIN users u ON te.user_id = u.id
+        ORDER BY te.work_date DESC, te.id DESC;
+        """,
+        ttl=0,
+    )
 
     # Convert PostgreSQL NUMERIC (Decimal) columns to float for metrics and charts
     for col in ["budget", "total_hours", "labor_cost", "direct_expenses", "total_spent", "remaining_budget"]:
@@ -98,11 +135,37 @@ with tab_overview:
     st.subheader("Budget vs. Actual Spend (Details)")
     st.dataframe(finance_df, use_container_width=True, hide_index=True)
 
+    st.subheader("Export Reports (CSV)")
+    dl1, dl2, dl3 = st.columns(3)
+    with dl1:
+        st.download_button(
+            label="⬇️ Download Project Summary",
+            data=dashboard_df.to_csv(index=False).encode("utf-8"),
+            file_name="project_dashboard.csv",
+            mime="text/csv",
+            use_container_width=True,
+        )
+    with dl2:
+        st.download_button(
+            label="⬇️ Download Financial Report",
+            data=finance_df.to_csv(index=False).encode("utf-8"),
+            file_name="project_financials.csv",
+            mime="text/csv",
+            use_container_width=True,
+        )
+    with dl3:
+        st.download_button(
+            label="⬇️ Download Time Logs",
+            data=time_export_df.to_csv(index=False).encode("utf-8"),
+            file_name="time_entries.csv",
+            mime="text/csv",
+            use_container_width=True,
+        )
+
 # ---------------------------------------------------------
 # TAB 2: INLINE EDITING + ADD PROJECTS & TASKS
 # ---------------------------------------------------------
 with tab_tasks:
-    # --- Inline Project Status & Progress Editor ---
     st.subheader("Edit Project Status & Progress")
     st.caption("Double-click a Status or Progress cell to update it, then click Save Project Changes.")
 
@@ -139,7 +202,7 @@ with tab_tasks:
         with conn.session as session:
             for idx, row in edited_projects_df.iterrows():
                 orig = projects_edit_df.loc[idx]
-                new_progress = 0 if row["progress"] != row["progress"] else int(row["progress"])
+                new_progress = 0 if pd.isna(row["progress"]) else int(row["progress"])
                 if row["status"] != orig["status"] or new_progress != int(orig["progress"]):
                     session.execute(
                         text(
@@ -168,7 +231,6 @@ with tab_tasks:
 
     st.divider()
 
-    # --- Inline Task Status Editor ---
     st.subheader("Edit Task Statuses")
     st.caption("Double-click any task's Status cell to change it, then click Save Task Changes.")
 
@@ -234,7 +296,6 @@ with tab_tasks:
 
     st.divider()
 
-    # --- Forms to Add New Projects & Tasks ---
     col_left, col_right = st.columns(2)
 
     with col_left:
@@ -368,3 +429,119 @@ with tab_finance:
                     )
                     st.success("Expense saved! Budget totals updated.")
                     st.rerun()
+
+# ---------------------------------------------------------
+# TAB 4: TEAM & HOURLY RATES
+# ---------------------------------------------------------
+with tab_team:
+    st.subheader("Edit Team Roles & Hourly Rates")
+    st.caption(
+        "Double-click any Role or Hourly Rate cell to update it, then click Save Team Changes. "
+        "Updated hourly rates immediately recalculate project labor costs."
+    )
+
+    team_edit_df = users_df.copy()
+    team_edit_df["hourly_rate"] = team_edit_df["hourly_rate"].astype(float)
+
+    disabled_team_cols = ["id", "full_name", "email"] if has_email_col else ["id", "full_name"]
+    team_col_config = {
+        "id": st.column_config.NumberColumn("ID", width="small"),
+        "full_name": st.column_config.TextColumn("Name"),
+        "role": st.column_config.TextColumn("Role"),
+        "hourly_rate": st.column_config.NumberColumn(
+            "Hourly Rate ($)",
+            min_value=0.0,
+            step=5.0,
+            format="$%.2f",
+            required=True,
+        ),
+    }
+    if has_email_col:
+        team_col_config["email"] = st.column_config.TextColumn("Email")
+
+    edited_team_df = st.data_editor(
+        team_edit_df,
+        key="team_editor",
+        use_container_width=True,
+        hide_index=True,
+        disabled=disabled_team_cols,
+        column_config=team_col_config,
+    )
+
+    if st.button("Save Team Changes", type="primary"):
+        team_changes = 0
+        with conn.session as session:
+            for idx, row in edited_team_df.iterrows():
+                orig = team_edit_df.loc[idx]
+                new_role = "" if pd.isna(row["role"]) else str(row["role"]).strip()
+                orig_role = "" if pd.isna(orig["role"]) else str(orig["role"]).strip()
+                new_rate = 0.0 if pd.isna(row["hourly_rate"]) else float(row["hourly_rate"])
+                orig_rate = float(orig["hourly_rate"])
+
+                if new_role != orig_role or abs(new_rate - orig_rate) > 1e-6:
+                    session.execute(
+                        text(
+                            """
+                            UPDATE users
+                            SET role = :role,
+                                hourly_rate = :hourly_rate
+                            WHERE id = :id
+                            """
+                        ),
+                        {
+                            "role": new_role,
+                            "hourly_rate": new_rate,
+                            "id": int(row["id"]),
+                        },
+                    )
+                    team_changes += 1
+            session.commit()
+
+        if team_changes > 0:
+            st.cache_data.clear()
+            st.success(f"Saved updates for {team_changes} team member(s)!")
+            st.rerun()
+        else:st.info("No team changes to save.")
+
+    st.divider()
+
+    st.subheader("Add New Team Member")
+    with st.form("new_member_form", clear_on_submit=True):
+        m_name = st.text_input("Full Name")
+        m_email = st.text_input("Email") if has_email_col else None
+        m_role = st.text_input("Role (e.g., Product Designer, Backend Engineer)")
+        m_rate = st.number_input("Hourly Rate ($)", min_value=0.0, step=5.0, value=70.0)
+
+        if st.form_submit_button("Add Team Member"):
+            if not m_name.strip():
+                st.error("Full name is required.")
+            elif has_email_col and email_required and not m_email.strip():
+                st.error("Email is required.")
+            else:
+                if has_email_col:
+                    run_write(
+                        """
+                        INSERT INTO users (full_name, email, role, hourly_rate)
+                        VALUES (:full_name, :email, :role, :hourly_rate)
+                        """,
+                        {
+                            "full_name": m_name.strip(),
+                            "email": m_email.strip() if m_email.strip() else None,
+                            "role": m_role.strip() or "member",
+                            "hourly_rate": m_rate,
+                        },
+                    )
+                else:
+                    run_write(
+                        """
+                        INSERT INTO users (full_name, role, hourly_rate)
+                        VALUES (:full_name, :role, :hourly_rate)
+                        """,
+                        {
+                            "full_name": m_name.strip(),
+                            "role": m_role.strip() or "member",
+                            "hourly_rate": m_rate,
+                        },
+                    )
+                st.success(f"Added {m_name.strip()} to the team!")
+                st.rerun()
